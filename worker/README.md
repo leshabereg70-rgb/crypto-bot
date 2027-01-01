@@ -48,12 +48,13 @@ Each published signal gets a stable ID and is appended to `signals.jsonl`. A sep
 - `PENDING_ENTRY`: entry zone has not been reached; expires after 60 minutes.
 - `ACTIVE`: the entry zone has been touched; monitor for TP or SL.
 - `TP_HIT` / `SL_HIT`: resolved win/loss.
+- `CANCELLED`: before activation, price moved more than 1.5% away from the entry zone; the worker does not chase price.
 - `EXPIRED`: entry zone was not reached within 60 minutes.
 - `AMBIGUOUS`: entry/TP/SL ordering cannot be established because the relevant levels were touched in the same 1m candle.
 
 The tracker never assumes a favourable order when a one-minute candle touches multiple levels. Such cases are separated from the win-rate denominator. Outcome notifications are sent to Telegram. Current counters are also written to `signals.jsonl.stats.json`.
 
-The JSONL file is append-only: signal records are preserved and status changes are added as separate `signal_update` events. Old records are replayed on restart. This journal measures **signal performance**, not the user's personal executions or P&L.
+The JSONL file is append-only: signal records are preserved and status changes are added as separate `signal_update` events. The current counters, including cancellations, are written to `signals.jsonl.stats.json`. Old records are replayed on restart. This journal measures **signal performance**, not the user's personal executions or P&L.
 
 ## Operational safety
 
