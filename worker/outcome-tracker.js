@@ -200,7 +200,7 @@ async function trackOnce() {
     const price = Number(quote?.lastPrice);
     if (s.status === "PENDING_ENTRY" && Number.isFinite(price) && price >= s.signal.entry_low && price <= s.signal.entry_high) {
       const minute = Math.floor(now / 60000) * 60000;
-      appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(now).toISOString(), activationPrice: price, activationSource: "live_ticker", activatedCandleAt: minute, lastProcessedCandleAt: minute });
+      appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(now).toISOString(), activationPrice: price, activationSource: "live_ticker", activatedCandleAt: minute, lastProcessedCandleAt: minute - 60000 });
       s = states.get(s.signalId);
     }
     let candles;
@@ -214,8 +214,24 @@ async function trackOnce() {
         if (candleClose <= expiresAt && c.high >= s.signal.entry_low && c.low <= s.signal.entry_high) {
           appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(candleClose).toISOString(), activationPrice: (s.signal.entry_low + s.signal.entry_high) / 2, activationSource: "closed_1m_candle_overlap", activatedCandleAt: c.time, lastProcessedCandleAt: c.time });
           s = states.get(s.signalId);
+          const isLong = s.signal.side === "LONG";
+          const sameCandleStop = isLong ? c.low <= s.signal.stop_loss : c.high >= s.signal.stop_loss;
+          const sameCandleTarget = isLong ? c.high >= s.signal.take_profit : c.low <= s.signal.take_profit;
+          if (sameCandleStop || sameCandleTarget) {
+            appendUpdate(s.signalId, { status: "AMBIGUOUS", outcome: "AMBIGUOUS_ENTRY_CANDLE", resolvedAt: new Date(candleClose).toISOString(), resolutionCandleAt: c.time, resolutionReason: "В свече касания зоны входа также затронут SL или TP; порядок неизвестен" });
+            s = states.get(s.signalId);
+          }
           lastProcessed = c.time;
-          break; // Do not count TP/SL in the same candle as entry activation.
+          break; // Never infer the order of entry and target/stop within one candle.
+        }
+        lastProcessed = c.time;
+      } else if (s.status === "ACTIVE" && c.time === Number(s.activatedCandleAt || 0)) {
+        const isLong = s.signal.side === "LONG";
+        const sameCandleStop = isLong ? c.low <= s.signal.stop_loss : c.high >= s.signal.stop_loss;
+        const sameCandleTarget = isLong ? c.high >= s.signal.take_profit : c.low <= s.signal.take_profit;
+        if (sameCandleStop || sameCandleTarget) {
+          appendUpdate(s.signalId, { status: "AMBIGUOUS", outcome: "AMBIGUOUS_ENTRY_CANDLE", resolvedAt: new Date(c.time + 60000).toISOString(), resolutionCandleAt: c.time, resolutionReason: "В минутной свече активации достигнут SL или TP; точный порядок неизвестен" });
+          s = states.get(s.signalId); break;
         }
         lastProcessed = c.time;
       } else if (s.status === "ACTIVE" && c.time > Number(s.activatedCandleAt || 0)) {
