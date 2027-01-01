@@ -35,6 +35,7 @@ function stats() {
     pending: rows.filter(x => x.status === "PENDING_ENTRY").length,
     active: rows.filter(x => x.status === "ACTIVE").length,
     tp, sl,
+    cancelled: rows.filter(x => x.status === "CANCELLED").length,
     expired: rows.filter(x => x.status === "EXPIRED").length,
     ambiguous: rows.filter(x => x.status === "AMBIGUOUS").length,
     winRate: tp + sl ? Number((tp / (tp + sl) * 100).toFixed(2)) : null
@@ -170,15 +171,15 @@ async function fetchClosed1m(symbol) {
 }
 
 async function notifyOutcomes() {
-  const terminal = [...states.values()].filter(x => ["TP_HIT", "SL_HIT", "EXPIRED", "AMBIGUOUS"].includes(x.status) && !x.notificationSentAt);
+  const terminal = [...states.values()].filter(x => ["TP_HIT", "SL_HIT", "CANCELLED", "EXPIRED", "AMBIGUOUS"].includes(x.status) && !x.notificationSentAt);
   for (const s of terminal) {
     const st = stats();
-    const title = { TP_HIT: "✅ TAKE PROFIT — WIN", SL_HIT: "🛑 STOP LOSS — LOSS", EXPIRED: "⌛ СИГНАЛ ИСТЁК — ВХОДА НЕ БЫЛО", AMBIGUOUS: "⚠️ НЕОДНОЗНАЧНО: SL и TP в одной свече" }[s.status];
+    const title = { TP_HIT: "✅ TAKE PROFIT — WIN", SL_HIT: "🛑 STOP LOSS — LOSS", CANCELLED: "🚫 СИГНАЛ ОТМЕНЁН — ЦЕНА УШЛА ОТ ВХОДА", EXPIRED: "⌛ СИГНАЛ ИСТЁК — ВХОДА НЕ БЫЛО", AMBIGUOUS: "⚠️ НЕОДНОЗНАЧНО: SL и TP в одной свече" }[s.status];
     const rate = st.winRate === null ? "н/д" : st.winRate.toFixed(1) + "%";
     const message = ["📒 CRYPTO — РЕЗУЛЬТАТ СИГНАЛА", title, s.signal.symbol + " | " + s.signal.side,
       "Вход: " + ((s.signal.entry_low + s.signal.entry_high) / 2), "SL: " + s.signal.stop_loss + " | TP: " + s.signal.take_profit,
       "Результат: " + (s.resolvedAt || new Date().toISOString()),
-      "Статистика: " + st.sent + " сигналов | TP " + st.tp + " | SL " + st.sl + " | истекло " + st.expired + " | неоднозначно " + st.ambiguous,
+      "Статистика: " + st.sent + " сигналов | TP " + st.tp + " | SL " + st.sl + " | отменено " + st.cancelled + " | истекло " + st.expired + " | неоднозначно " + st.ambiguous,
       "Win rate по однозначным TP/SL: " + rate, "Это статистика сигналов, не личный P&L. Ордеров нет."].join("\n");
     try {
       const messageId = await telegramSender(message);
@@ -198,10 +199,21 @@ async function trackOnce() {
     const expiresAt = Date.parse(s.expiresAt);
     const quote = snapshot.map.get(s.signal.symbol);
     const price = Number(quote?.lastPrice);
-    if (s.status === "PENDING_ENTRY" && Number.isFinite(price) && price >= s.signal.entry_low && price <= s.signal.entry_high) {
-      const minute = Math.floor(now / 60000) * 60000;
-      appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(now).toISOString(), activationPrice: price, activationSource: "live_ticker", activatedCandleAt: minute, lastProcessedCandleAt: minute - 60000 });
-      s = states.get(s.signalId);
+    if (s.status === "PENDING_ENTRY" && Number.isFinite(price)) {
+      const distancePct = price < s.signal.entry_low
+        ? (s.signal.entry_low - price) / price * 100
+        : price > s.signal.entry_high
+          ? (price - s.signal.entry_high) / price * 100
+          : 0;
+      if (distancePct > 1.5) {
+        appendUpdate(s.signalId, { status: "CANCELLED", outcome: "CANCELLED_NO_ENTRY", resolvedAt: new Date(now).toISOString(), resolutionReason: "Цена ушла дальше 1.5% от зоны входа; догонять нельзя" });
+        continue;
+      }
+      if (price >= s.signal.entry_low && price <= s.signal.entry_high) {
+        const minute = Math.floor(now / 60000) * 60000;
+        appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(now).toISOString(), activationPrice: price, activationSource: "live_ticker", activatedCandleAt: minute, lastProcessedCandleAt: minute - 60000 });
+        s = states.get(s.signalId);
+      }
     }
     let candles;
     try { candles = await fetchClosed1m(s.signal.symbol); }
