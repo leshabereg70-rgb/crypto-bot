@@ -1,52 +1,62 @@
 module.exports = async function handler(req, res) {
   if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
     return res.status(405).json({ ok: false, error: "Use POST" });
   }
 
   const setupKey = process.env.CRON_SECRET;
   const suppliedKey = req.headers["x-setup-key"];
 
-  if (!setupKey || !suppliedKey || suppliedKey !== setupKey) {
+  if (!setupKey || suppliedKey !== setupKey) {
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
 
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
 
-  if (!token || !chatId) {
-    return res.status(500).json({
-      ok: false,
-      error: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
-    });
-  }
+  const text = `🚀 CRYPTO | TRADE SIGNAL
 
-  const text = "✅ CRYPTO: Telegram-связь с сервером работает. Это тестовое сообщение.";
-  const telegramUrl = `https://api.telegram.org/bot${token}/sendMessage`;
+BTCUSDT — LONG
+
+Класс: A
+Таймфрейм: 15m / 1H
+
+Вход: 95 000 USDT
+Stop Loss: 94 000 USDT
+Take Profit: 97 000 USDT
+
+R:R: 1:2
+Плечо: 3x
+Риск: $5
+Размер позиции: $475
+
+Подтверждения:
+• Восходящий тренд на 1H
+• Пробой локального сопротивления
+• Рост объёма при пробое
+
+Актуальность: 60 минут`;
 
   try {
-    const response = await fetch(telegramUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        disable_web_page_preview: true
-      })
-    });
+    const response = await fetch(
+      `https://api.telegram.org/bot${token}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: text
+        })
+      }
+    );
 
-    const data = await response.json();
+    const result = await response.json();
 
-    if (!response.ok || !data.ok) {
-      return res.status(502).json({
-        ok: false,
-        error: "Telegram API rejected the message",
-        telegram_description: data.description || "Unknown Telegram API error"
-      });
+    if (!result.ok) {
+      return res.status(502).json({ ok: false, error: result.description });
     }
 
-    return res.status(200).json({ ok: true, message: "Test message sent" });
+    return res.status(200).json({ ok: true, message: "Signal sent" });
   } catch (error) {
-    return res.status(502).json({ ok: false, error: "Could not reach Telegram API" });
+    return res.status(500).json({ ok: false, error: "Telegram request failed" });
   }
 };
