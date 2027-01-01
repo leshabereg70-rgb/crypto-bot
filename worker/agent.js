@@ -280,6 +280,52 @@ async function scanOnce() {
   console.log(JSON.stringify({ ok: true, scanned: tickers.length, analyzed: candidates.length, proposed: signals.length, sent, rejected, at: startedAt.toISOString() }));
 }
 
+async function sendOneTimeSampleTelegram() {
+  if (process.env.TELEGRAM_SAMPLE_ON_START !== "true") return;
+  const marker = JOURNAL + ".telegram-sample-sent";
+  if (fs.existsSync(marker)) {
+    console.log("Telegram sample already sent; skipping duplicate.");
+    return;
+  }
+  const sample = [
+    "🧪 CRYPTO — ПРИМЕР ФОРМАТА СИГНАЛА",
+    "Это демонстрация оформления, НЕ реальный торговый сигнал.",
+    "",
+    "🪙 ETHUSDT | LONG | A (8/10)",
+    "⏱ Таймфрейм: 1H",
+    "",
+    "💰 ТОЧКА ВХОДА",
+    "Вход: 1545 – 1555",
+    "🛑 Stop Loss: 1530",
+    "🎯 Take Profit: 1610",
+    "⚖️ R:R: 1:2.20 | Плечо в расчёте: 3x",
+    "Цена Bybit: демонстрационные данные",
+    "",
+    "💵 РАЗМЕР ПОЗИЦИИ (расчётный)",
+    "🏦 Банк: $1,000.00",
+    "🛡 Риск: $5.00 (0.5%)",
+    "📦 Объём позиции: $311.00 (0.2 ETH)",
+    "⚙️ Маржа при 3x: $103.67",
+    "🎯 Потенциал до TP: +$11.00 (+10.61% к марже)",
+    "🔻 Убыток при SL: -$5.00",
+    "",
+    "🔎 ПОДТВЕРЖДЕНИЯ",
+    "• Тренд 1H",
+    "• Подтверждение тренда 15m",
+    "• Импульс RSI и объём",
+    "❌ Отмена: демонстрационное условие отмены",
+    "",
+    "📒 Так будет выглядеть сообщение с реальными данными после проверок.",
+    "Количество в реальном сигнале необходимо округлить вниз по шагу количества Bybit; комиссии, funding и проскальзывание не включены.",
+    "⚠️ Пример не является рекомендацией. Ордер автоматически не открывается."
+  ].join("\\n");
+  const sentAt = new Date().toISOString();
+  const messageId = await sendTelegram(sample);
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ sentAt, messageId }), { flag: "wx" });
+  console.log(JSON.stringify({ stage: "telegram_sample_delivered", messageId, sentAt }));
+}
+
 async function sendStartupTelegramTest() {
   if (process.env.TELEGRAM_TEST_ON_START !== "true") return;
   const marker = JOURNAL + ".telegram-test-sent";
@@ -301,6 +347,7 @@ async function main() {
   outcomeTracker.init(JOURNAL, sendTelegram);
   console.log("CRYPTO agent starting; scan interval(ms):", INTERVAL_MS);
   await sendStartupTelegramTest();
+  await sendOneTimeSampleTelegram();
 
   // Monitor open signals independently of the five-minute market scan.
   (async function outcomeLoop() {
