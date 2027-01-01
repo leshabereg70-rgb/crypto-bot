@@ -5,6 +5,9 @@ const BYBIT = "https://api.bybit.com";
 const INTERVAL_MS = Number(process.env.SCAN_INTERVAL_MS || 300000);
 const TOP_N = 12;
 const JOURNAL = process.env.JOURNAL_PATH || path.join(process.cwd(), "data", "signals.jsonl");
+// Position sizing defaults to the user's agreed $1,000 reference balance and 0.5% risk.
+const ACCOUNT_BALANCE_USD = Number(process.env.ACCOUNT_BALANCE_USD || 1000);
+const RISK_PER_TRADE_PCT = Number(process.env.RISK_PER_TRADE_PCT || 0.5);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const outcomeTracker = require("./outcome-tracker");
@@ -139,21 +142,62 @@ async function sendTelegram(message) {
   return result.result.message_id;
 }
 
+function money(value) {
+  return "$" + Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function units(value) {
+  return Number(value).toFixed(8).replace(/\.0+$|(?<=\.[0-9]*?)0+$/g, "").replace(/\.$/, "");
+}
+
 function formatSignal(s, fetchedAt) {
+  // Use the less favourable edge of the entry zone so the planned stop risk
+  // does not exceed the configured dollar risk before fees and slippage.
+  const bank = Number.isFinite(ACCOUNT_BALANCE_USD) && ACCOUNT_BALANCE_USD > 0 ? ACCOUNT_BALANCE_USD : 1000;
+  const riskPct = Number.isFinite(RISK_PER_TRADE_PCT) && RISK_PER_TRADE_PCT > 0 ? RISK_PER_TRADE_PCT : 0.5;
+  const riskUsd = bank * riskPct / 100;
+  const leverage = Number(s.leverage);
+  const worstEntry = s.side === "LONG" ? Number(s.entry_high) : Number(s.entry_low);
+  const stopDistance = Math.abs(worstEntry - Number(s.stop_loss));
+  const quantity = stopDistance > 0 ? riskUsd / stopDistance : 0;
+  const positionUsd = quantity * worstEntry;
+  const marginUsd = leverage > 0 ? positionUsd / leverage : 0;
+  const targetDistance = s.side === "LONG"
+    ? Number(s.take_profit) - worstEntry
+    : worstEntry - Number(s.take_profit);
+  const targetProfitUsd = quantity * targetDistance;
+  const targetRoiPct = marginUsd > 0 ? targetProfitUsd / marginUsd * 100 : 0;
+  const stopLossUsd = quantity * stopDistance;
+
   return [
-    "📊 CRYPTO — НОВЫЙ СИГНАЛ",
-    s.symbol + " | " + s.side + " | " + s.grade + " (" + s.score + "/10)",
-    "ТФ: " + s.timeframe,
+    "🚨 CRYPTO — ТОРГОВЫЙ СИГНАЛ",
+    "",
+    "🪙 " + s.symbol + " | " + s.side + " | " + s.grade + " (" + s.score + "/10)",
+    "⏱ Таймфрейм: " + s.timeframe,
+    "",
+    "💰 ТОЧКА ВХОДА",
     "Вход: " + s.entry_low + " – " + s.entry_high,
-    "SL: " + s.stop_loss,
-    "TP: " + s.take_profit,
-    "R:R (пересчитан): 1:" + s.rr + " | Плечо: до " + s.leverage + "x",
-    "Цена Bybit: " + s.livePrice,
-    "Подтверждения: " + (s.confirmations || []).join("; "),
-    "Отмена: " + s.invalidation,
-    "Анализ: " + s.rationale,
-    "Данные Bybit: " + fetchedAt,
-    "Решение о входе принимаешь ты. Это аналитический сигнал, не ордер."
+    "🛑 Stop Loss: " + s.stop_loss,
+    "🎯 Take Profit: " + s.take_profit,
+    "⚖️ R:R: 1:" + s.rr + " | Плечо в расчёте: " + leverage + "x",
+    "",
+    "💵 РАЗМЕР ПОЗИЦИИ (расчётный)",
+    "🏦 Банк: " + money(bank),
+    "🛡 Риск: " + money(riskUsd) + " (" + riskPct + "%)",
+    "📦 Объём позиции: " + money(positionUsd) + " (" + units(quantity) + " " + s.symbol.replace(/USDT$/, "") + ")",
+    "⚙️ Маржа при " + leverage + "x: " + money(marginUsd),
+    "🎯 Потенциал до TP: +" + money(targetProfitUsd) + " (+" + targetRoiPct.toFixed(2) + "% к марже)",
+    "🔻 Убыток при SL: -" + money(stopLossUsd),
+    "",
+    "🔎 ПОДТВЕРЖДЕНИЯ",
+    (s.confirmations || []).map(x => "• " + x).join("\n"),
+    "❌ Отмена: " + s.invalidation,
+    "",
+    "📒 Сигнал автоматически записан в журнал; результат будет отслеживаться.",
+    "Расчёт по худшей цене диапазона входа. Комиссии, funding, проскальзывание и шаг количества Bybit не учтены — количество округлять вниз.",
+    "⚠️ Решение о входе принимаешь ты. Это аналитический сигнал, ордер автоматически не открывается.",
+    "Цена Bybit при проверке: " + s.livePrice,
+    "Время проверки: " + fetchedAt
   ].join("\n");
 }
 
