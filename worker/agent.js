@@ -1,0 +1,208 @@
+const fs = require("node:fs");
+const path = require("node:path");
+
+const BYBIT = "https://api.bybit.com";
+const INTERVAL_MS = Number(process.env.SCAN_INTERVAL_MS || 300000);
+const TOP_N = 30;
+const JOURNAL = process.env.JOURNAL_PATH || path.join(process.cwd(), "data", "signals.jsonl");
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function bybit(pathname) {
+  const response = await fetch(BYBIT + pathname, { headers: { Accept: "application/json" } });
+  if (!response.ok) throw new Error("Bybit HTTP " + response.status);
+  const body = await response.json();
+  if (body.retCode !== 0) throw new Error("Bybit API " + body.retMsg);
+  return body.result;
+}
+
+async function getMarket() {
+  const result = await bybit("/v5/market/tickers?category=linear");
+  return result.list
+    .filter(x => x.symbol.endsWith("USDT") && Number(x.turnover24h) > 0)
+    .sort((a, b) => Number(b.turnover24h) - Number(a.turnover24h))
+    .slice(0, 200);
+}
+
+async function getCandles(symbol, interval) {
+  const result = await bybit("/v5/market/kline?category=linear&symbol=" +
+    encodeURIComponent(symbol) + "&interval=" + interval + "&limit=80");
+  return result.list.slice().reverse().map(x => ({
+    time: Number(x[0]), open: Number(x[1]), high: Number(x[2]),
+    low: Number(x[3]), close: Number(x[4]), volume: Number(x[5])
+  }));
+}
+
+function ema(values, period) {
+  const k = 2 / (period + 1);
+  let value = values[0];
+  for (let i = 1; i < values.length; i++) value = values[i] * k + value * (1 - k);
+  return value;
+}
+
+function rsi(values, period = 14) {
+  let gains = 0, losses = 0;
+  for (let i = values.length - period; i < values.length; i++) {
+    const d = values[i] - values[i - 1];
+    if (d > 0) gains += d; else losses -= d;
+  }
+  if (losses === 0) return 100;
+  const rs = gains / losses;
+  return 100 - 100 / (1 + rs);
+}
+
+function summarize(candles) {
+  const closes = candles.map(x => x.close);
+  const last = candles[candles.length - 1];
+  const prior = candles.slice(-21, -1);
+  const avgVolume = prior.reduce((s, x) => s + x.volume, 0) / Math.max(prior.length, 1);
+  return {
+    price: last.close,
+    ema20: ema(closes.slice(-40), 20),
+    ema50: ema(closes.slice(-60), 50),
+    rsi14: rsi(closes),
+    volumeRatio: avgVolume ? last.volume / avgVolume : 0,
+    recentHigh: Math.max(...prior.map(x => x.high)),
+    recentLow: Math.min(...prior.map(x => x.low)),
+    candleTime: last.time
+  };
+}
+
+function readJournal() {
+  try {
+    return fs.readFileSync(JOURNAL, "utf8").trim().split("\n").filter(Boolean).map(x => JSON.parse(x));
+  } catch { return []; }
+}
+
+function appendJournal(entry) {
+  fs.mkdirSync(path.dirname(JOURNAL), { recursive: true });
+  fs.appendFileSync(JOURNAL, JSON.stringify(entry) + "\n");
+}
+
+async function askAnalyst(candidates) {
+  if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is missing");
+  const model = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + process.env.OPENAI_API_KEY,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model,
+      input: [
+        { role: "system", content: "You are the CRYPTO market analyst. Use only supplied market data. Return strict JSON only: {\"signals\":[...]}. Do not invent prices or facts. Emit only setups with at least 3 independent confirmations, score >=7/10, stop loss mandatory, reward/risk >=2.0. For each signal provide symbol, side (LONG/SHORT), score, grade (A+/A/B), timeframe, entry_low, entry_high, stop_loss, take_profit, leverage (max 3), rr, confirmations (array), invalidation, rationale. If no valid setup, return an empty signals array. Never suggest actual order execution." },
+        { role: "user", content: JSON.stringify({ rules: "Bybit linear USDT perpetuals. Conservative technical setups only.", candidates }) }
+      ],
+      text: { format: { type: "json_object" } },
+      max_output_tokens: 3000
+    })
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error("OpenAI API error: " + (data.error?.message || response.status));
+  const text = (data.output || []).flatMap(x => x.content || []).filter(x => x.type === "output_text").map(x => x.text).join("");
+  if (!text) throw new Error("OpenAI returned an empty analysis");
+  return JSON.parse(text).signals || [];
+}
+
+async function sendTelegram(message) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) throw new Error("Telegram environment is incomplete");
+  const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: message, disable_web_page_preview: true })
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw new Error("Telegram error: " + (result.description || response.status));
+  return result.result.message_id;
+}
+
+function formatSignal(s, fetchedAt) {
+  return [
+    "📊 CRYPTO — НОВЫЙ СИГНАЛ",
+    s.symbol + " | " + s.side + " | " + s.grade + " (" + s.score + "/10)",
+    "ТФ: " + s.timeframe,
+    "Вход: " + s.entry_low + " – " + s.entry_high,
+    "SL: " + s.stop_loss,
+    "TP: " + s.take_profit,
+    "R:R: " + s.rr + " | Плечо: до " + s.leverage + "x",
+    "Подтверждения: " + (s.confirmations || []).join("; "),
+    "Отмена: " + s.invalidation,
+    "Анализ: " + s.rationale,
+    "Данные Bybit: " + fetchedAt,
+    "Решение о входе принимаешь ты. Это аналитический сигнал, не ордер."
+  ].join("\n");
+}
+
+async function scanOnce() {
+  const startedAt = new Date();
+  const tickers = await getMarket();
+  const selected = tickers.slice(0, TOP_N);
+  const candidates = [];
+  for (const ticker of selected) {
+    try {
+      const [m15, h1] = await Promise.all([
+        getCandles(ticker.symbol, "15"),
+        getCandles(ticker.symbol, "60")
+      ]);
+      if (m15.length < 60 || h1.length < 60) continue;
+      candidates.push({
+        symbol: ticker.symbol,
+        turnover24h: Number(ticker.turnover24h),
+        fundingRate: Number(ticker.fundingRate),
+        openInterest: Number(ticker.openInterest),
+        change24hPct: Number(ticker.price24hPcnt) * 100,
+        tf15m: summarize(m15),
+        tf1h: summarize(h1),
+        quoteFetchedAt: new Date().toISOString()
+      });
+      await sleep(80);
+    } catch (error) {
+      console.error("Candle fetch failed", ticker.symbol, error.message);
+    }
+  }
+
+  const signals = await askAnalyst(candidates);
+  const journal = readJournal();
+  const recentKeys = new Set(journal.filter(x => x.type === "signal" && Date.now() - Date.parse(x.sentAt) < 60 * 60 * 1000)
+    .map(x => x.signal.symbol + ":" + x.signal.side));
+  let sent = 0;
+  for (const signal of signals) {
+    const valid = signal && /^[A-Z0-9]+USDT$/.test(signal.symbol) &&
+      ["LONG", "SHORT"].includes(signal.side) && Number(signal.score) >= 7 &&
+      Number(signal.rr) >= 2 && Number(signal.leverage) <= 3 &&
+      Number.isFinite(Number(signal.stop_loss)) &&
+      Number.isFinite(Number(signal.take_profit)) &&
+      Number.isFinite(Number(signal.entry_low)) &&
+      Number.isFinite(Number(signal.entry_high)) &&
+      Array.isArray(signal.confirmations) && signal.confirmations.length >= 3;
+    if (!valid) continue;
+    const key = signal.symbol + ":" + signal.side;
+    if (recentKeys.has(key)) continue;
+    const sentAt = new Date().toISOString();
+    const quote = candidates.find(x => x.symbol === signal.symbol);
+    const messageId = await sendTelegram(formatSignal(signal, quote?.quoteFetchedAt || sentAt));
+    appendJournal({
+      type: "signal", sentAt, telegramMessageId: messageId,
+      signal, marketSnapshot: quote || null,
+      status: "OPEN_FOR_EVALUATION",
+      note: "Signal logged regardless of user's decision to enter."
+    });
+    recentKeys.add(key);
+    sent++;
+  }
+  console.log(JSON.stringify({ ok: true, scanned: tickers.length, analyzed: candidates.length, sent, at: startedAt.toISOString() }));
+}
+
+async function main() {
+  console.log("CRYPTO agent starting; interval(ms):", INTERVAL_MS);
+  for (;;) {
+    try { await scanOnce(); }
+    catch (error) { console.error("Scan cycle failed:", error.message); }
+    await sleep(INTERVAL_MS);
+  }
+}
+
+main().catch(error => { console.error(error); process.exit(1); });
