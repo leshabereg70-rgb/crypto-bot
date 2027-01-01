@@ -1,6 +1,6 @@
 # CRYPTO autonomous analyst worker
 
-Always-on Node.js worker for Bybit USDT linear perpetual market analysis. It sends research signals to Telegram and automatically records every published signal, independently of whether the user enters a trade. **The worker does not place orders and does not manage exchange positions.**
+Always-on Node.js worker for Bybit USDT linear perpetual market analysis. It sends research signals to Telegram and automatically records every published signal, independently of whether the user enters a trade. **The worker does not place orders or manage exchange positions.**
 
 ## Runtime
 
@@ -49,13 +49,12 @@ Each published signal gets a stable ID and is appended to `signals.jsonl`. A sep
 - `ACTIVE`: the entry zone has been touched; monitor for TP or SL.
 - `TP_HIT` / `SL_HIT`: resolved win/loss.
 - `CANCELLED`: before activation, price moved more than 1.5% away from the entry zone; the worker does not chase price.
-- `CANCELLED`: before activation, price moved more than 1.5% away from the entry zone; the worker does not chase price.
 - `EXPIRED`: entry zone was not reached within 60 minutes.
-- `AMBIGUOUS`: entry/TP/SL ordering cannot be established because the relevant levels were touched in the same 1m candle.
+- `AMBIGUOUS`: entry/TP/SL ordering cannot be established because relevant levels were touched in the same 1m candle.
 
-The tracker never assumes a favourable order when a one-minute candle touches multiple levels. Such cases are separated from the win-rate denominator. Outcome notifications are sent to Telegram. Current counters (including cancelled setups) are also written to `signals.jsonl.stats.json`.
+The tracker never assumes a favourable order when a one-minute candle touches multiple levels. Such cases are separated from the win-rate denominator. Outcome notifications are sent to Telegram. Current counters, including cancellations, are written to `signals.jsonl.stats.json`.
 
-The JSONL file is append-only: signal records are preserved and status changes are added as separate `signal_update` events. The current counters, including cancellations, are written to `signals.jsonl.stats.json`. Old records are replayed on restart. This journal measures **signal performance**, not the user's personal executions or P&L.
+The JSONL file is append-only: signal records are preserved and status changes are added as separate `signal_update` events. Old records are replayed on restart. This journal measures **signal performance**, not the user's personal executions or P&L.
 
 ## Operational safety
 
