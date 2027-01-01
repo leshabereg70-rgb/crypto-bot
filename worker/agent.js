@@ -147,7 +147,7 @@ function money(value) {
 }
 
 function units(value) {
-  return Number(value).toFixed(8).replace(/\.0+$|(?<=\.[0-9]*?)0+$/g, "").replace(/\.$/, "");
+  return Number(value).toFixed(8).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
 }
 
 function formatSignal(s, fetchedAt) {
