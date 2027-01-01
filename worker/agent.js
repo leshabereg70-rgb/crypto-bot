@@ -318,7 +318,7 @@ async function sendOneTimeSampleTelegram() {
     "📒 Так будет выглядеть сообщение с реальными данными после проверок.",
     "Количество в реальном сигнале необходимо округлить вниз по шагу количества Bybit; комиссии, funding и проскальзывание не включены.",
     "⚠️ Пример не является рекомендацией. Ордер автоматически не открывается."
-  ].join("\\n");
+  ].join("\n");
   const sentAt = new Date().toISOString();
   const messageId = await sendTelegram(sample);
   fs.mkdirSync(path.dirname(marker), { recursive: true });
