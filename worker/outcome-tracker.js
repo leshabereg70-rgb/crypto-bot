@@ -199,17 +199,15 @@ async function trackOnce() {
     const expiresAt = Date.parse(s.expiresAt);
     const quote = snapshot.map.get(s.signal.symbol);
     const price = Number(quote?.lastPrice);
+    let pendingTooFar = false;
     if (s.status === "PENDING_ENTRY" && Number.isFinite(price)) {
       const distancePct = price < s.signal.entry_low
         ? (s.signal.entry_low - price) / price * 100
         : price > s.signal.entry_high
           ? (price - s.signal.entry_high) / price * 100
           : 0;
-      if (distancePct > 1.5) {
-        appendUpdate(s.signalId, { status: "CANCELLED", outcome: "CANCELLED_NO_ENTRY", resolvedAt: new Date(now).toISOString(), resolutionReason: "Цена ушла дальше 1.5% от зоны входа; догонять нельзя" });
-        continue;
-      }
-      if (price >= s.signal.entry_low && price <= s.signal.entry_high) {
+      pendingTooFar = distancePct > 1.5;
+      if (!pendingTooFar && distancePct === 0) {
         const minute = Math.floor(now / 60000) * 60000;
         appendUpdate(s.signalId, { status: "ACTIVE", activatedAt: new Date(now).toISOString(), activationPrice: price, activationSource: "live_ticker", activatedCandleAt: minute, lastProcessedCandleAt: minute - 60000 });
         s = states.get(s.signalId);
@@ -266,6 +264,10 @@ async function trackOnce() {
       appendUpdate(s.signalId, { lastProcessedCandleAt: lastProcessed, lastCheckedAt: new Date().toISOString(), lastObservedPrice: Number.isFinite(price) ? price : null });
     }
     s = states.get(old.signalId);
+    if (s?.status === "PENDING_ENTRY" && pendingTooFar) {
+      appendUpdate(s.signalId, { status: "CANCELLED", outcome: "CANCELLED_NO_ENTRY", resolvedAt: new Date().toISOString(), resolutionReason: "После проверки минутных свечей цена ушла дальше 1.5% от зоны входа; догонять нельзя" });
+      continue;
+    }
     if (s?.status === "PENDING_ENTRY" && Date.now() >= expiresAt) {
       appendUpdate(s.signalId, { status: "EXPIRED", outcome: "NOT_ACTIVATED", resolvedAt: new Date().toISOString(), resolutionReason: "Зона входа не достигнута за 60 минут" });
     }
