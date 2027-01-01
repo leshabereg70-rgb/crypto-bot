@@ -7,16 +7,29 @@ const TOP_N = 12;
 const JOURNAL = process.env.JOURNAL_PATH || path.join(process.cwd(), "data", "signals.jsonl");
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const outcomeTracker = require("./outcome-tracker");
+let bybitQueue = Promise.resolve();
+let lastBybitRequestAt = 0;
 
 async function bybit(pathname) {
-  // Public Bybit endpoints are paced to stay comfortably below rate limits.
-  await sleep(500);
-  const response = await fetch(BYBIT + pathname, { headers: { Accept: "application/json" } });
-  if (!response.ok) throw new Error("Bybit HTTP " + response.status);
-  const body = await response.json();
-  if (body.retCode !== 0) throw new Error("Bybit API " + body.retMsg);
-  return body.result;
+  const run = async () => {
+    const wait = Math.max(0, 500 - (Date.now() - lastBybitRequestAt));
+    if (wait) await sleep(wait);
+    lastBybitRequestAt = Date.now();
+    const response = await fetch(BYBIT + pathname, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error("Bybit HTTP " + response.status);
+    const body = await response.json();
+    if (body.retCode !== 0) throw new Error("Bybit API " + body.retMsg);
+    return body.result;
+  };
+  const next = bybitQueue.then(run, run);
+  bybitQueue = next.catch(() => {});
+  return next;
 }
+globalThis.__CRYPTO_BYBIT_REQUEST__ = bybit;
 
 async function getMarket() {
   const result = await bybit("/v5/market/tickers?category=linear");
@@ -29,10 +42,11 @@ async function getMarket() {
 async function getCandles(symbol, interval) {
   const result = await bybit("/v5/market/kline?category=linear&symbol=" +
     encodeURIComponent(symbol) + "&interval=" + interval + "&limit=80");
+  const intervalMs = Number(interval) * 60 * 1000;
   return result.list.slice().reverse().map(x => ({
     time: Number(x[0]), open: Number(x[1]), high: Number(x[2]),
     low: Number(x[3]), close: Number(x[4]), volume: Number(x[5])
-  }));
+  })).filter(c => c.time + intervalMs <= Date.now());
 }
 
 function ema(values, period) {
@@ -78,7 +92,11 @@ function readJournal() {
 
 function appendJournal(entry) {
   fs.mkdirSync(path.dirname(JOURNAL), { recursive: true });
+  if (entry.type === "signal" && !entry.signalId) {
+    entry.signalId = "sig-" + Date.now() + "-" + entry.signal.symbol + "-" + entry.signal.side;
+  }
   fs.appendFileSync(JOURNAL, JSON.stringify(entry) + "\n");
+  outcomeTracker.onJournalEntry(entry);
 }
 
 async function askAnalyst(candidates) {
@@ -129,7 +147,8 @@ function formatSignal(s, fetchedAt) {
     "Вход: " + s.entry_low + " – " + s.entry_high,
     "SL: " + s.stop_loss,
     "TP: " + s.take_profit,
-    "R:R: " + s.rr + " | Плечо: до " + s.leverage + "x",
+    "R:R (пересчитан): 1:" + s.rr + " | Плечо: до " + s.leverage + "x",
+    "Цена Bybit: " + s.livePrice,
     "Подтверждения: " + (s.confirmations || []).join("; "),
     "Отмена: " + s.invalidation,
     "Анализ: " + s.rationale,
@@ -169,32 +188,52 @@ async function scanOnce() {
   const journal = readJournal();
   const recentKeys = new Set(journal.filter(x => x.type === "signal" && Date.now() - Date.parse(x.sentAt) < 60 * 60 * 1000)
     .map(x => x.signal.symbol + ":" + x.signal.side));
+  // Refresh Bybit quotes after the model response. Only these quotes can authorize a signal.
+  const freshTickersList = signals.length ? await getMarket() : [];
+  const freshTickers = new Map(freshTickersList.map(x => [x.symbol, x]));
+  const quoteFetchedAt = Date.now();
   let sent = 0;
-  for (const signal of signals) {
-    const valid = signal && /^[A-Z0-9]+USDT$/.test(signal.symbol) &&
-      ["LONG", "SHORT"].includes(signal.side) && Number(signal.score) >= 7 &&
-      Number(signal.rr) >= 2 && Number(signal.leverage) <= 3 &&
-      Number.isFinite(Number(signal.stop_loss)) &&
-      Number.isFinite(Number(signal.take_profit)) &&
-      Number.isFinite(Number(signal.entry_low)) &&
-      Number.isFinite(Number(signal.entry_high)) &&
-      Array.isArray(signal.confirmations) && signal.confirmations.length >= 3;
-    if (!valid) continue;
+  let rejected = 0;
+  for (const rawSignal of signals) {
+    const symbol = String(rawSignal?.symbol || "").toUpperCase();
+    const candidate = candidates.find(x => x.symbol === symbol);
+    const validation = outcomeTracker.validateSignal(rawSignal, candidate, freshTickers.get(symbol), quoteFetchedAt);
+    if (!validation.ok) {
+      rejected++;
+      console.log(JSON.stringify({ stage: "signal_rejected", symbol, reason: validation.reason }));
+      continue;
+    }
+    const signal = validation.signal;
+    const currentStats = outcomeTracker.stats();
+    if (currentStats.pending + currentStats.active >= 3) {
+      rejected++;
+      console.log(JSON.stringify({ stage: "signal_rejected", symbol, reason: "Достигнут лимит 3 открытых сигналов" }));
+      continue;
+    }
     const key = signal.symbol + ":" + signal.side;
-    if (recentKeys.has(key)) continue;
+    if (recentKeys.has(key)) {
+      rejected++;
+      console.log(JSON.stringify({ stage: "signal_rejected", symbol, reason: "Повтор того же направления в пределах 60 минут" }));
+      continue;
+    }
     const sentAt = new Date().toISOString();
-    const quote = candidates.find(x => x.symbol === signal.symbol);
-    const messageId = await sendTelegram(formatSignal(signal, quote?.quoteFetchedAt || sentAt));
+    const quote = freshTickers.get(symbol);
+    const messageId = await sendTelegram(formatSignal(signal, new Date(quoteFetchedAt).toISOString()));
     appendJournal({
       type: "signal", sentAt, telegramMessageId: messageId,
-      signal, marketSnapshot: quote || null,
+      signal,
+      marketSnapshot: {
+        ticker: quote,
+        quoteFetchedAt: new Date(quoteFetchedAt).toISOString(),
+        indicators: { tf15m: candidate.tf15m, tf1h: candidate.tf1h }
+      },
       status: "OPEN_FOR_EVALUATION",
-      note: "Signal logged regardless of user's decision to enter."
+      note: "Signal is logged automatically regardless of the user's decision to enter."
     });
     recentKeys.add(key);
     sent++;
   }
-  console.log(JSON.stringify({ ok: true, scanned: tickers.length, analyzed: candidates.length, sent, at: startedAt.toISOString() }));
+  console.log(JSON.stringify({ ok: true, scanned: tickers.length, analyzed: candidates.length, proposed: signals.length, sent, rejected, at: startedAt.toISOString() }));
 }
 
 async function sendStartupTelegramTest() {
@@ -215,8 +254,20 @@ async function sendStartupTelegramTest() {
 }
 
 async function main() {
-  console.log("CRYPTO agent starting; interval(ms):", INTERVAL_MS);
+  outcomeTracker.init(JOURNAL, sendTelegram);
+  console.log("CRYPTO agent starting; scan interval(ms):", INTERVAL_MS);
   await sendStartupTelegramTest();
+
+  // Monitor open signals independently of the five-minute market scan.
+  (async function outcomeLoop() {
+    const trackingInterval = Math.max(15000, Number(process.env.TRACK_INTERVAL_MS || 30000));
+    for (;;) {
+      try { await outcomeTracker.trackOnce(); }
+      catch (error) { console.error("Outcome tracking cycle failed:", error.message); }
+      await sleep(trackingInterval);
+    }
+  })();
+
   for (;;) {
     try { await scanOnce(); }
     catch (error) { console.error("Scan cycle failed:", error.message); }
