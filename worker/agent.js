@@ -3,12 +3,14 @@ const path = require("node:path");
 
 const BYBIT = "https://api.bybit.com";
 const INTERVAL_MS = Number(process.env.SCAN_INTERVAL_MS || 300000);
-const TOP_N = 30;
+const TOP_N = 12;
 const JOURNAL = process.env.JOURNAL_PATH || path.join(process.cwd(), "data", "signals.jsonl");
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function bybit(pathname) {
+  // Public Bybit endpoints are paced to stay comfortably below rate limits.
+  await sleep(500);
   const response = await fetch(BYBIT + pathname, { headers: { Accept: "application/json" } });
   if (!response.ok) throw new Error("Bybit HTTP " + response.status);
   const body = await response.json();
@@ -143,10 +145,8 @@ async function scanOnce() {
   const candidates = [];
   for (const ticker of selected) {
     try {
-      const [m15, h1] = await Promise.all([
-        getCandles(ticker.symbol, "15"),
-        getCandles(ticker.symbol, "60")
-      ]);
+      const m15 = await getCandles(ticker.symbol, "15");
+      const h1 = await getCandles(ticker.symbol, "60");
       if (m15.length < 60 || h1.length < 60) continue;
       candidates.push({
         symbol: ticker.symbol,
@@ -158,12 +158,13 @@ async function scanOnce() {
         tf1h: summarize(h1),
         quoteFetchedAt: new Date().toISOString()
       });
-      await sleep(80);
+      await sleep(300);
     } catch (error) {
       console.error("Candle fetch failed", ticker.symbol, error.message);
     }
   }
 
+  console.log(JSON.stringify({ stage: "bybit_scan_complete", tickers: tickers.length, deepAnalyzed: candidates.length, at: new Date().toISOString() }));
   const signals = await askAnalyst(candidates);
   const journal = readJournal();
   const recentKeys = new Set(journal.filter(x => x.type === "signal" && Date.now() - Date.parse(x.sentAt) < 60 * 60 * 1000)
@@ -196,8 +197,26 @@ async function scanOnce() {
   console.log(JSON.stringify({ ok: true, scanned: tickers.length, analyzed: candidates.length, sent, at: startedAt.toISOString() }));
 }
 
+async function sendStartupTelegramTest() {
+  if (process.env.TELEGRAM_TEST_ON_START !== "true") return;
+  const marker = JOURNAL + ".telegram-test-sent";
+  if (fs.existsSync(marker)) {
+    console.log("Telegram startup test already sent; skipping duplicate.");
+    return;
+  }
+  const sentAt = new Date().toISOString();
+  const messageId = await sendTelegram(
+    "✅ CRYPTO — ТЕСТ TELEGRAM\n\nСервер Railway запущен, бот успешно доставляет сообщения в канал.\nЭто только проверка связи, не торговый сигнал.\nАвтоматические ордера отключены."
+  );
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ sentAt, messageId }), { flag: "wx" });
+  appendJournal({ type: "system_test", sentAt, telegramMessageId: messageId, status: "DELIVERED" });
+  console.log(JSON.stringify({ stage: "telegram_test_delivered", messageId, sentAt }));
+}
+
 async function main() {
   console.log("CRYPTO agent starting; interval(ms):", INTERVAL_MS);
+  await sendStartupTelegramTest();
   for (;;) {
     try { await scanOnce(); }
     catch (error) { console.error("Scan cycle failed:", error.message); }
