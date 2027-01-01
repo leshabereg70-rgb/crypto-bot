@@ -21,6 +21,8 @@ Optional:
 - `OPENAI_MODEL` (default: `gpt-4.1-mini`)
 - `SCAN_INTERVAL_MS` (default: `300000`, five minutes)
 - `TRACK_INTERVAL_MS` (default: `30000`, 30 seconds; minimum 15 seconds)
+- `ACCOUNT_BALANCE_USD` (default: `1000`, reference balance used for position sizing)
+- `RISK_PER_TRADE_PCT` (default: `0.5`, percent of reference balance risked at the stop)
 - `JOURNAL_PATH` (default: `./data/signals.jsonl`)
 
 Do not commit secrets to this repository.
@@ -39,7 +41,7 @@ A signal is rejected unless all of these checks pass:
 - Score is 7–10, leverage is 1–3x, and at least three technical confirmations are independently supported by the supplied Bybit indicators.
 - No duplicate direction for the same symbol within 60 minutes; no more than three pending/active signals at once.
 
-The model cannot override these checks. An invalid or stale setup is not published.
+The model cannot override these checks. An invalid or stale setup is not published. Telegram sizing uses the worse edge of the entry range, calculates notional from the configured reference balance and risk percentage, and divides by signal leverage to estimate required margin. Quantity must be rounded down to the instrument's Bybit lot step; fees, funding and slippage are not included in the estimate.
 
 ## Outcome ledger
 
